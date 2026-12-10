@@ -233,6 +233,31 @@ class ShadowPass extends RenderGraphPass {
     }
 
     final layout = _layout;
+    // Fast path: a single cached cascade tile with no spot/point tiles and no
+    // dynamic casters can be published directly without allocating a transient
+    // atlas or running ShadowCopyFragment (48 MB bandwidth at 2048x2048).
+    if (plan != null &&
+        _cascades.length == 1 &&
+        _spotShadows == null &&
+        _pointShadows == null &&
+        plan.entries.length == 1 &&
+        plan.entries[0].tile != null &&
+        !_hasDynamicCasters()) {
+      final cached = plan.entries[0].tile!;
+      context.blackboard.set(kShadowMapBlackboardKey, cached);
+      context.blackboard.set(kShadowAtlasLayoutBlackboardKey, layout);
+      if (shared != null && deferredPipelineBuilds == deferredBefore) {
+        shared
+          ..atlas = cached
+          ..layout = layout
+          ..spotInfo = null;
+      }
+      final shadowUniform = _shadowUniform;
+      if (shadowUniform != null) {
+        context.blackboard.set(kShadowUniformBlackboardKey, shadowUniform);
+      }
+      return;
+    }
     // fp32 (not fp16): the far cascade's orthographic depth range spans
     // hundreds of world units, and fp16's ~11-bit mantissa quantizes
     // window-space depth into steps coarser than the shadow depth bias.
@@ -466,6 +491,18 @@ class ShadowPass extends RenderGraphPass {
 
   static gpu.Viewport _viewport(ShadowAtlasTile tile) =>
       gpu.Viewport(x: tile.x, y: tile.y, width: tile.size, height: tile.size);
+
+  /// Whether any visible shadow-casting item is dynamic (not `shadowStatic`)
+  /// and participates in the directional light's caster channel mask.
+  bool _hasDynamicCasters() {
+    for (final item in _renderScene.items) {
+      if (item.shadowStatic) continue;
+      if (!item.visible || !item.castsShadows) continue;
+      if ((item.lightChannelMask & _casterChannelMask) == 0) continue;
+      return true;
+    }
+    return false;
+  }
 
   /// Replays a cascade's cached static content into its atlas [tile],
   /// writing the stored depth to both the color channel and the fragment
