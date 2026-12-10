@@ -86,24 +86,29 @@ highp vec3 BiasDirectionalShadowPosition(highp vec3 world_pos, vec3 n) {
   return world_pos + n * normal_offset;
 }
 
+// The rotated Poisson kernel's tap positions. A constant array reads as one
+// indexed load; the if-ladder it replaces kept every compare live across the
+// kernel loop, which on some GLES compilers cost registers in every lit shader.
+const vec2 kPoissonShadowTaps[16] = vec2[16](
+    vec2(-0.94201624, -0.39906216),
+    vec2(0.94558609, -0.76890725),
+    vec2(-0.09418410, -0.92938870),
+    vec2(0.34495938, 0.29387760),
+    vec2(-0.91588581, 0.45771432),
+    vec2(-0.81544232, -0.87912464),
+    vec2(-0.38277543, 0.27676845),
+    vec2(0.97484398, 0.75648379),
+    vec2(0.44323325, -0.97511554),
+    vec2(0.53742981, -0.47373420),
+    vec2(-0.26496911, -0.41893023),
+    vec2(0.79197514, 0.19090188),
+    vec2(-0.24188840, 0.99706507),
+    vec2(-0.81409955, 0.91437590),
+    vec2(0.19984126, 0.78641367),
+    vec2(0.14383161, -0.14100790));
+
 vec2 PoissonShadowTap(int i) {
-  if (i == 0) return vec2(-0.94201624, -0.39906216);
-  if (i == 1) return vec2(0.94558609, -0.76890725);
-  if (i == 2) return vec2(-0.09418410, -0.92938870);
-  if (i == 3) return vec2(0.34495938, 0.29387760);
-  if (i == 4) return vec2(-0.91588581, 0.45771432);
-  if (i == 5) return vec2(-0.81544232, -0.87912464);
-  if (i == 6) return vec2(-0.38277543, 0.27676845);
-  if (i == 7) return vec2(0.97484398, 0.75648379);
-  if (i == 8) return vec2(0.44323325, -0.97511554);
-  if (i == 9) return vec2(0.53742981, -0.47373420);
-  if (i == 10) return vec2(-0.26496911, -0.41893023);
-  if (i == 11) return vec2(0.79197514, 0.19090188);
-  if (i == 12) return vec2(-0.24188840, 0.99706507);
-  if (i == 13) return vec2(-0.81409955, 0.91437590);
-  if (i == 14) return vec2(0.19984126, 0.78641367);
-  if (i == 15) return vec2(0.14383161, -0.14100790);
-  return vec2(0.0);
+  return i < 16 ? kPoissonShadowTaps[i] : vec2(0.0);
 }
 
 vec2 FixedShadowTap(int i) {
@@ -153,7 +158,20 @@ float SampleCascade(int cascade, int count, highp vec3 proj, highp float box) {
   highp float max_radius =
       max(frag_info.shadow_softness / box, frag_info.shadow_texel_size);
   highp float radius = max_radius;
-  if (filter_index > 1.5 && filter_index < 2.5) {
+#ifdef FLUTTER_SCENE_NO_PCSS_SHADOWS
+  // Compiled out (LightingFeature.pcssShadows): the runtime never selects it,
+  // and a constant lets the compiler drop the blocker search.
+  bool is_pcss = false;
+#else
+  bool is_pcss = filter_index > 1.5 && filter_index < 2.5;
+#endif
+#ifdef FLUTTER_SCENE_NO_BILINEAR_SHADOWS
+  // Compiled out (LightingFeature.bilinearShadows), likewise.
+  bool is_bilinear = false;
+#else
+  bool is_bilinear = filter_index > 2.5;
+#endif
+  if (is_pcss) {
     // Percentage-closer soft shadows: find the mean blocker depth inside the
     // light's angular cone, then widen the filter with the blocker distance
     // so shadows sharpen at contact. The cascade's clip depth spans 7 * box
@@ -180,15 +198,13 @@ float SampleCascade(int cascade, int count, highp vec3 proj, highp float box) {
   // The Poisson positions are selected when fixed_filter is 0, the stable grid
   // positions when it is 1. The latter preserves the same 17-tap pattern.
   //
-  // TODO(flutter_scene): use file-scope const arrays once impellerc/SPIRV-Cross
-  // emits valid ES 1.00 array constructors for them.
   float shadow = 0.0;
   // Most fragments are fully lit or fully shadowed. Probe the kernel's center
   // and corners first and run the full kernel only where they disagree (the
   // penumbra), which cuts the shadow-map reads on texture-rate-bound GPUs.
   // PCSS keeps its own path, since its blocker search sizes the kernel.
   bool settled = false;
-  if (filter_index < 1.5 || filter_index > 2.5) {
+  if (!is_pcss) {
     float probe =
         ShadowTap(vec2(0.0), ca, sa, radius, uv, origin, extent,
                   receiver_depth) +
@@ -205,7 +221,7 @@ float SampleCascade(int cascade, int count, highp vec3 proj, highp float box) {
   }
   if (settled) {
     // The probes agree, so the kernel would too.
-  } else if (filter_index > 2.5) {
+  } else if (is_bilinear) {
     // 4-tap bilinear PCF: 4 taps x 4 texels = 16 samples total (matching the
     // 16-sample budget), producing continuous analog filtering with zero
     // noise rotation or stepped banding.
@@ -269,7 +285,13 @@ float CascadeBlendWeight(highp vec2 uv, highp float margin, highp float band) {
 // so no uniform array is indexed with a dynamic index (misread for indices past
 // the first by some GLES drivers).
 float SampleShadow(highp vec3 world_pos, vec3 n) {
+#ifdef FLUTTER_SCENE_NO_SHADOW_CASCADES
+  // Compiled out (LightingFeature.shadowCascades): the runtime plans a single
+  // cascade, and a constant count lets the compiler drop the cascade walk.
+  int count = 1;
+#else
   int count = int(frag_info.shadow_cascade_count);
+#endif
   // Select and sample with the same displaced position. Selecting with the
   // original point could choose a tile that normal bias moves outside, making
   // every PCF tap clamp to one edge texel and producing a visible band.
@@ -299,7 +321,10 @@ float SampleShadow(highp vec3 world_pos, vec3 n) {
       // the loop has a single exit.
       if (weight < 1.0) {
         highp vec4 pos = vec4(biased_world_pos, 1.0);
-#if defined(IMPELLER_TARGET_METAL) || defined(IMPELLER_TARGET_VULKAN)
+#if defined(FLUTTER_SCENE_NO_SHADOW_CASCADES)
+        highp vec4 light_clip = frag_info.light_space_matrix[0] * pos;
+        highp float box = frag_info.cascade_box_sizes[0];
+#elif defined(IMPELLER_TARGET_METAL) || defined(IMPELLER_TARGET_VULKAN)
         highp vec4 light_clip = frag_info.light_space_matrix[i] * pos;
         highp float box = frag_info.cascade_box_sizes[i];
 #else

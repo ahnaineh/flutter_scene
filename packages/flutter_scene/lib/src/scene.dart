@@ -205,7 +205,7 @@ ShadowAtlasLayout? _planShadowAtlas(
   final light = lightComponent?.light;
   final cascaded = light != null && light.castsShadow;
   return ShadowAtlasLayout.plan(
-    cascadeCount: cascaded ? light.shadowCascadeCount.clamp(1, 4) : 0,
+    cascadeCount: cascaded ? light.effectiveShadowCascadeCount : 0,
     cascadeResolution: cascaded ? light.shadowMapResolution : 0,
     spotResolutions: [
       for (final caster in spotShadowFrame?.casters ?? const [])

@@ -807,7 +807,8 @@ highp vec4 EvaluateLighting(MaterialInputs material) {
 #endif
         // Spot shadow, when this spot has a slot in the shared atlas. Gate on
         // the geometric normal (the shadow is a geometric property).
-#ifndef FLUTTER_SCENE_SKIP_SHADOWS
+#if !defined(FLUTTER_SCENE_SKIP_SHADOWS) && \
+    !defined(FLUTTER_SCENE_NO_SPOT_SHADOWS)
         if (cone > 0.0 && l3.y > -0.5 &&
             frag_info.shadow_atlas_params.x > 0.5) {
           float spot_shadow =

@@ -269,6 +269,25 @@ class DirectionalLight {
   /// The percentage-closer filtering pattern used to sample the shadow map.
   DirectionalShadowFilter shadowFilter;
 
+  /// The filter the cascades draw with: [shadowFilter], unless this build
+  /// compiled its sampling out of the lit shaders (see
+  /// [effectiveDirectionalShadowFilter]).
+  @internal
+  DirectionalShadowFilter get effectiveShadowFilter =>
+      effectiveDirectionalShadowFilter(
+        shadowFilter,
+        compiledOutLightingFeatures,
+      );
+
+  /// The cascades the sun draws with: [shadowCascadeCount] clamped to 1
+  /// through 4, or 1 when this build compiled the cascade selection out of the
+  /// lit shaders (see [effectiveDirectionalShadowCascadeCount]).
+  @internal
+  int get effectiveShadowCascadeCount => effectiveDirectionalShadowCascadeCount(
+    shadowCascadeCount,
+    compiledOutLightingFeatures,
+  );
+
   /// Marches the camera depth buffer toward the light for small-scale
   /// contact shadowing that shadow-map resolution and bias miss. Runs on the
   /// screen-space occlusion chain (enabling this adds those passes even with
@@ -346,7 +365,7 @@ class DirectionalLight {
       ui.Size(aspectRatio, 1.0),
     );
     final orthographic = projection.orthographic;
-    final count = shadowCascadeCount.clamp(1, 4);
+    final count = effectiveShadowCascadeCount;
     final near = projection.near;
     final far = orthographic
         ? math.min(shadowMaxDistance, projection.far)
@@ -1008,6 +1027,44 @@ class ShadowCascade {
   final double radius;
 }
 
+/// The filter the sun's cascades draw with for a light asking for [filter]:
+/// a filter whose sampling the lit shaders were built without (see
+/// [LightingFeature.pcssShadows] and [LightingFeature.bilinearShadows]) falls
+/// back to [DirectionalShadowFilter.rotatedPoisson], the default.
+@internal
+DirectionalShadowFilter effectiveDirectionalShadowFilter(
+  DirectionalShadowFilter filter,
+  Set<LightingFeature> compiledOut,
+) {
+  final feature = switch (filter) {
+    DirectionalShadowFilter.pcss => LightingFeature.pcssShadows,
+    DirectionalShadowFilter.bilinearPcf => LightingFeature.bilinearShadows,
+    _ => null,
+  };
+  if (feature == null || !compiledOut.contains(feature)) return filter;
+  debugWarnCompiledOutLightingFeatures({feature}, compiledOut);
+  return DirectionalShadowFilter.rotatedPoisson;
+}
+
+/// The cascades the sun draws with for a light asking for [count]: [count]
+/// clamped to 1 through 4, or 1 when the lit shaders were built without
+/// [LightingFeature.shadowCascades]. The one cascade then spans the light's
+/// whole shadow distance.
+@internal
+int effectiveDirectionalShadowCascadeCount(
+  int count,
+  Set<LightingFeature> compiledOut,
+) {
+  final clamped = count.clamp(1, 4);
+  if (clamped == 1 || !compiledOut.contains(LightingFeature.shadowCascades)) {
+    return clamped;
+  }
+  debugWarnCompiledOutLightingFeatures({
+    LightingFeature.shadowCascades,
+  }, compiledOut);
+  return 1;
+}
+
 /// Forces the full lit entries everywhere, so parity tests can render the
 /// same frame with and without the lean tier.
 bool debugDisableLeanLighting = false;
@@ -1162,6 +1219,7 @@ class Lighting {
       LightingFeature.environmentBlending,
     if (ssaoMap != null || ssaoIndirectLight) LightingFeature.ambientOcclusion,
     if (pointShadowTileCount > 0) LightingFeature.pointShadows,
+    if (spotShadowCount > 0) LightingFeature.spotShadows,
     if (environmentMap.parallaxBoxCenter != null &&
         environmentMap.parallaxBoxHalfExtents != null)
       LightingFeature.parallaxReflection,
