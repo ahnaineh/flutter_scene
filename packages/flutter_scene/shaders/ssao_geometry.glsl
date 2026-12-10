@@ -46,14 +46,21 @@ vec3 ReconstructNormal(vec2 uv, vec3 center) {
   vec3 top = ViewPositionBase(p - ivec2(0, 1));
   vec3 bottom = ViewPositionBase(p + ivec2(0, 1));
 
+  highp float depth_k =
+      ViewProjectionDepthFactor(center_sample.z, AO_INFO.proj_offset.xyz);
+  highp vec2 pixel_world =
+      max((2.0 * AO_INFO.proj.xy * depth_k) / vec2(size), vec2(1e-4));
+
   float dl = abs(center_sample.z - left.z);
   float dr = abs(right.z - center_sample.z);
   vec3 dx;
   if (p.x == 0) {
-    dx = right - center_sample;
+    dx = dr <= 2.0 * pixel_world.x ? (right - center_sample)
+                                   : vec3(pixel_world.x, 0.0, 0.0);
   } else if (p.x == size.x - 1) {
-    dx = center_sample - left;
-  } else if (abs(dl - dr) < 0.02 * max(center_sample.z, 0.1)) {
+    dx = dl <= 2.0 * pixel_world.x ? (center_sample - left)
+                                   : vec3(pixel_world.x, 0.0, 0.0);
+  } else if (max(dl, dr) <= 2.0 * min(dl, dr) + 0.5 * pixel_world.x) {
     dx = (right - left) * 0.5;
   } else {
     dx = dl < dr ? (center_sample - left) : (right - center_sample);
@@ -63,10 +70,12 @@ vec3 ReconstructNormal(vec2 uv, vec3 center) {
   float db = abs(bottom.z - center_sample.z);
   vec3 dy;
   if (p.y == 0) {
-    dy = bottom - center_sample;
+    dy = db <= 2.0 * pixel_world.y ? (bottom - center_sample)
+                                   : vec3(0.0, -pixel_world.y, 0.0);
   } else if (p.y == size.y - 1) {
-    dy = center_sample - top;
-  } else if (abs(dt - db) < 0.02 * max(center_sample.z, 0.1)) {
+    dy = dt <= 2.0 * pixel_world.y ? (center_sample - top)
+                                   : vec3(0.0, -pixel_world.y, 0.0);
+  } else if (max(dt, db) <= 2.0 * min(dt, db) + 0.5 * pixel_world.y) {
     dy = (bottom - top) * 0.5;
   } else {
     dy = dt < db ? (center_sample - top) : (bottom - center_sample);
