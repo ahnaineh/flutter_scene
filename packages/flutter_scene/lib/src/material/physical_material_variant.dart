@@ -262,14 +262,44 @@ class PhysicalMaterialVariant extends PreprocessedMaterial {
     required super.fragmentShader,
     required super.metadata,
     required this.transmissive,
+    required this.clearcoatOnly,
     required this.lightmapped,
   });
 
   /// Whether this variant samples the captured scene color.
   final bool transmissive;
 
+  /// Whether this variant uses the lean clearcoat-only shader (`PhysicalClearcoat`)
+  /// instead of the full `PhysicalOpaque` uber-shader.
+  final bool clearcoatOnly;
+
   /// Whether this variant reads its diffuse ambient from a baked lightmap.
   final bool lightmapped;
+
+  /// Whether [descriptor] can use the lean `PhysicalClearcoat` shader:
+  /// scalar clearcoat with default IOR/specular and no feature textures or
+  /// other physical extensions (sheen, transmission, iridescence, anisotropy).
+  static bool isClearcoatOnly(PhysicalMaterialDescriptor d) =>
+      d.transmission <= 0.0 &&
+      d.clearcoat > 0.0 &&
+      d.diffuseTransmission <= 0.0 &&
+      d.iridescence <= 0.0 &&
+      d.anisotropy == 0.0 &&
+      d.sheenColor.x == 0.0 &&
+      d.sheenColor.y == 0.0 &&
+      d.sheenColor.z == 0.0 &&
+      d.ior == 1.5 &&
+      d.specular == 1.0 &&
+      d.specularColor.x == 1.0 &&
+      d.specularColor.y == 1.0 &&
+      d.specularColor.z == 1.0 &&
+      d.emissiveTexture.source == null &&
+      d.occlusionTexture.source == null &&
+      d.specularTexture.source == null &&
+      d.specularColorTexture.source == null &&
+      d.clearcoatTexture.source == null &&
+      d.clearcoatRoughnessTexture.source == null &&
+      d.clearcoatNormalTexture.source == null;
 
   @override
   bool get usesLightmapVariant => lightmapped;
@@ -283,7 +313,12 @@ class PhysicalMaterialVariant extends PreprocessedMaterial {
     bool lightmapped = false,
   }) {
     final transmissive = descriptor.transmission > 0.0;
-    final name = transmissive ? 'PhysicalTransmission' : 'PhysicalOpaque';
+    final clearcoatOnly = isClearcoatOnly(descriptor);
+    final name = transmissive
+        ? 'PhysicalTransmission'
+        : clearcoatOnly
+        ? 'PhysicalClearcoat'
+        : 'PhysicalOpaque';
     final entry = lightmapped ? lightmapEntryName(name) : name;
     final assets = _physicalAssets;
     if (assets == null) {
@@ -307,6 +342,7 @@ class PhysicalMaterialVariant extends PreprocessedMaterial {
             fragmentShader: require(entry),
             metadata: metadata,
             transmissive: transmissive,
+            clearcoatOnly: clearcoatOnly,
             lightmapped: lightmapped,
           )
           ..setShadowFragmentShader(require('${entry}Shadow'))
@@ -409,6 +445,35 @@ class PhysicalMaterialVariant extends PreprocessedMaterial {
   bool isOpaque() => _isOpaque;
 
   void _apply(PhysicalMaterialDescriptor d) {
+    if (clearcoatOnly) {
+      parameters
+        ..setVec4('base_color_factor', d.baseColor)
+        ..setFloat('metallic_factor', d.metallic)
+        ..setFloat('roughness_factor', d.roughness)
+        ..setFloat('normal_scale', d.normalScale)
+        ..setInt('alpha_mode', d.alphaMode.index)
+        ..setFloat('alpha_cutoff', d.alphaCutoff)
+        ..setVec3('emissive_factor', d.emissive.xyz)
+        ..setFloat('emissive_strength', d.emissiveStrength)
+        ..setFloat('clearcoat', d.clearcoat)
+        ..setFloat('clearcoat_roughness', d.clearcoatRoughness)
+        ..setInt(
+          'has_base_color_map',
+          d.baseColorTexture.source != null ? 1 : 0,
+        )
+        ..setInt(
+          'has_metallic_roughness_map',
+          d.metallicRoughnessTexture.source != null ? 1 : 0,
+        )
+        ..setInt('has_normal_map', d.normalTexture.source != null ? 1 : 0);
+      _setTexture('base_color_texture', d.baseColorTexture);
+      _setTransform('base_color', d.baseColorTexture);
+      _setTexture('metallic_roughness_texture', d.metallicRoughnessTexture);
+      _setTransform('metallic_roughness', d.metallicRoughnessTexture);
+      _setTexture('normal_texture', d.normalTexture);
+      _setTransform('normal', d.normalTexture);
+      return;
+    }
     parameters
       ..setVec4('base_color_factor', d.baseColor)
       ..setFloat('metallic_factor', d.metallic)

@@ -275,7 +275,7 @@ float SpecularAARoughness(vec3 normal, float roughness) {
   return filtered;
 }
 
-#ifdef FLUTTER_SCENE_PHYSICAL_MATERIAL
+#if defined(FLUTTER_SCENE_PHYSICAL_MATERIAL) || defined(FLUTTER_SCENE_CLEARCOAT)
 // One light's independent dielectric clearcoat lobe. The complete underlying
 // material is attenuated by the view Fresnel only after every contribution has
 // been accumulated.
@@ -427,7 +427,7 @@ highp vec4 EvaluateLighting(MaterialInputs material) {
   float metallic = material.metallic;
   float roughness = SpecularAARoughness(normal, material.roughness);
 
-#ifdef FLUTTER_SCENE_PHYSICAL_MATERIAL
+#if defined(FLUTTER_SCENE_PHYSICAL_MATERIAL) || defined(FLUTTER_SCENE_CLEARCOAT)
   vec3 coat_normal = normalize(material.clearcoat_normal);
   float coat_roughness = SpecularAARoughness(
       coat_normal, material.clearcoat_roughness);
@@ -621,6 +621,10 @@ highp vec4 EvaluateLighting(MaterialInputs material) {
   reflection_normal = reflect(-camera_normal, bent_normal);
   reflection_normal = normalize(
       mix(reflection_normal, bent_normal, roughness * roughness));
+#elif defined(FLUTTER_SCENE_CLEARCOAT)
+  // The physical path's lookup for an isotropic surface.
+  reflection_normal = normalize(
+      mix(reflection_normal, normal, roughness * roughness));
 #endif
 
   highp vec3 direct = vec3(0.0);
@@ -708,7 +712,7 @@ highp vec4 EvaluateLighting(MaterialInputs material) {
       direct += radiance * (window * window) * facing *
                 (spec_color * spec_shape * material.specular +
                  albedo * (1.0 - metallic) * diff_shape);
-#ifdef FLUTTER_SCENE_PHYSICAL_MATERIAL
+#if defined(FLUTTER_SCENE_PHYSICAL_MATERIAL) || defined(FLUTTER_SCENE_CLEARCOAT)
       // The clearcoat's own LTC lobe over the same rect, with the coat's
       // normal and roughness and the dielectric F0 of 0.04. The base layer's
       // coat attenuation is applied once at the final composite.
@@ -856,7 +860,7 @@ highp vec4 EvaluateLighting(MaterialInputs material) {
         albedo, metallic, light_roughness, reflectance, n_dot_v,
         material.specular, anisotropic_tangent, anisotropic_bitangent);
 #endif
-#ifdef FLUTTER_SCENE_PHYSICAL_MATERIAL
+#if defined(FLUTTER_SCENE_PHYSICAL_MATERIAL) || defined(FLUTTER_SCENE_CLEARCOAT)
     coat_direct += EvaluateClearcoatLight(
         punctual_light_vector, radiance, coat_normal, camera_normal,
         coat_roughness);
@@ -1085,7 +1089,9 @@ highp vec4 EvaluateLighting(MaterialInputs material) {
   ambient += material.diffuse_transmission_color * (1.0 - metallic) *
              material.diffuse_transmission *
              transmitted_irradiance * occlusion * ambient_shadow;
-#ifndef FLUTTER_SCENE_CUSTOM_AMBIENT
+#endif
+#if (defined(FLUTTER_SCENE_PHYSICAL_MATERIAL) || defined(FLUTTER_SCENE_CLEARCOAT)) && \
+    !defined(FLUTTER_SCENE_CUSTOM_AMBIENT)
   if (material.clearcoat > 0.0) {
     vec3 coat_reflection = reflect(-camera_normal, coat_normal);
     highp vec3 coat_prefiltered = SampleRadianceEnv(prefiltered_radiance,
@@ -1103,6 +1109,7 @@ highp vec4 EvaluateLighting(MaterialInputs material) {
                frag_info.environment_intensity;
   }
 #endif
+#ifdef FLUTTER_SCENE_PHYSICAL_MATERIAL
   // TODO(sheen-ibl): replace this diffuse-scaled ambient term with a
   // preintegrated Charlie environment lobe and directional-albedo compensation.
   ambient += material.sheen_color * irradiance *
@@ -1149,7 +1156,7 @@ highp vec4 EvaluateLighting(MaterialInputs material) {
                                    anisotropic_bitangent) *
              sun_visibility;
 #endif
-#ifdef FLUTTER_SCENE_PHYSICAL_MATERIAL
+#if defined(FLUTTER_SCENE_PHYSICAL_MATERIAL) || defined(FLUTTER_SCENE_CLEARCOAT)
     coat_direct += EvaluateClearcoatLight(
         light_vector, frag_info.directional_light_color.rgb, coat_normal,
         camera_normal, coat_roughness) * sun_visibility;
@@ -1197,6 +1204,8 @@ highp vec4 EvaluateLighting(MaterialInputs material) {
   highp vec3 transmitted_light = material.transmission_color * albedo *
                            (vec3(1.0) - clamp(FssEss, 0.0, 1.0));
   out_color += transmitted_light * specular_transmission;
+#endif
+#if defined(FLUTTER_SCENE_PHYSICAL_MATERIAL) || defined(FLUTTER_SCENE_CLEARCOAT)
   float coat_fresnel = FresnelSchlick(
       coat_n_dot_v, vec3(0.04)).r;
   float coat_weight = clamp(material.clearcoat, 0.0, 1.0);

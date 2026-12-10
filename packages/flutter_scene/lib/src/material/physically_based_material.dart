@@ -1183,9 +1183,11 @@ class PhysicallyBasedMaterial extends Material {
       );
     }
     final descriptor = _toDescriptor();
+    final clearcoatOnly = PhysicalMaterialVariant.isClearcoatOnly(descriptor);
     final prepared = _preparedVariant;
     if (prepared == null ||
         prepared.transmissive != _usesTransmissionVariant ||
+        prepared.clearcoatOnly != clearcoatOnly ||
         prepared.lightmapped != lightmapped) {
       _preparedVariant = PhysicalMaterialVariant.fromDescriptor(
         descriptor,

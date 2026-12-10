@@ -237,6 +237,7 @@ Future<void> buildBundledPhysicalMaterials({
   buildOutput: buildOutput,
   materials: const [
     'assets/materials/physical_opaque.fmat',
+    'assets/materials/physical_clearcoat.fmat',
     'assets/materials/physical_transmission.fmat',
     'assets/materials/shadow_catcher.fmat',
   ],
@@ -248,7 +249,10 @@ Future<void> buildBundledPhysicalMaterials({
   // refractive glass, which nothing bakes, and the axis doubles their entries.
   // TODO(lightmap-transmission): generate the axis for PhysicalTransmission
   // too if a transmissive lightmapped surface ever comes up.
-  lightmapVariantMaterials: const {'PhysicalOpaque'},
+  lightmapVariantMaterials: const {'PhysicalOpaque', 'PhysicalClearcoat'},
+  materialDefines: const {
+    'PhysicalClearcoat': ['FLUTTER_SCENE_CLEARCOAT'],
+  },
   sourceRoot: sourceRoot,
   owner: owner,
   pruneGeneratedTree: pruneGeneratedTree,
@@ -266,6 +270,7 @@ Future<void> _buildMaterials({
   required MaterialAssetMode assetMode,
   bool generateShadowVariants = false,
   Set<String> lightmapVariantMaterials = const {},
+  Map<String, List<String>> materialDefines = const {},
   Uri? sourceRoot,
   String? owner,
   bool pruneGeneratedTree = true,
@@ -501,6 +506,7 @@ Future<void> _buildMaterials({
             compiled.material.shadingModel != FmatShadingModel.unlit,
         debugViews: debugViews,
         compiledOutLightingFeatures: compiledOutLightingFeatures,
+        extraDefines: materialDefines[entryName] ?? const [],
       );
       if (materialHasDepthSurface(compiled.material)) {
         for (final kind in DepthSurfaceKind.values) {
@@ -732,12 +738,14 @@ Map<String, String> emitFragmentShaderVariants(
   bool generateLightmapVariant = false,
   bool debugViews = false,
   Set<LightingFeature> compiledOutLightingFeatures = const {},
+  List<String> extraDefines = const [],
 }) {
   final material = compiled.material;
   final entryName = material.name;
   // The surface debug views and the compiled-out lighting features apply to
   // the shaded entries only; the depth surfaces never light anything.
   final base = [
+    ...extraDefines,
     if (debugViews) kDebugViewsDefine,
     for (final f in LightingFeature.values)
       if (compiledOutLightingFeatures.contains(f)) f.define,

@@ -54,15 +54,17 @@ struct MaterialInputs {
   // A value the material wants to inspect. Never shaded; shown raw by the
   // `custom` surface debug channel (see material_debug.glsl).
   vec3 debug;
+#if defined(FLUTTER_SCENE_PHYSICAL_MATERIAL) || defined(FLUTTER_SCENE_CLEARCOAT)
+  float clearcoat;
+  float clearcoat_roughness;
+  vec3 clearcoat_normal;
+#endif
 #ifdef FLUTTER_SCENE_PHYSICAL_MATERIAL
   // Advanced physical fields. These exist only in physical shader variants,
   // so standard/unlit materials keep their original interface and cost.
   vec3 specular_color;
   float specular_weight;
   float ior;
-  float clearcoat;
-  float clearcoat_roughness;
-  vec3 clearcoat_normal;
   vec3 sheen_color;
   float sheen_roughness;
   float transmission;
@@ -92,13 +94,15 @@ MaterialInputs InitMaterialInputs() {
   material.specular = 1.0;
   material.occlusion = 1.0;
   material.debug = vec3(0.0);
+#if defined(FLUTTER_SCENE_PHYSICAL_MATERIAL) || defined(FLUTTER_SCENE_CLEARCOAT)
+  material.clearcoat = 0.0;
+  material.clearcoat_roughness = 0.0;
+  material.clearcoat_normal = material.normal;
+#endif
 #ifdef FLUTTER_SCENE_PHYSICAL_MATERIAL
   material.specular_color = vec3(1.0);
   material.specular_weight = 1.0;
   material.ior = 1.5;
-  material.clearcoat = 0.0;
-  material.clearcoat_roughness = 0.0;
-  material.clearcoat_normal = material.normal;
   material.sheen_color = vec3(0.0);
   material.sheen_roughness = 0.0;
   material.transmission = 0.0;
