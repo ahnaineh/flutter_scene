@@ -1527,8 +1527,10 @@ class PhysicallyBasedMaterial extends Material {
   @override
   gpu.Shader fragmentShaderForLighting(Lighting lighting) {
     _ensurePreparedVariant();
-    return _preparedVariant?.fragmentShaderForLighting(lighting) ??
-        super.fragmentShaderForLighting(lighting);
+    final prepared = _preparedVariant;
+    if (prepared == null) return super.fragmentShaderForLighting(lighting);
+    prepared.receivesShadows = receivesShadows;
+    return prepared.fragmentShaderForLighting(lighting);
   }
 
   // The filtered pyramid is only sampled when the lod fraction is nonzero
@@ -1587,6 +1589,7 @@ class PhysicallyBasedMaterial extends Material {
         ..lightListOffset = lightListOffset
         ..lightListCount = lightListCount
         ..lightChannelMask = lightChannelMask
+        ..receivesShadows = receivesShadows
         ..modelScaleX = modelScaleX
         ..modelScaleY = modelScaleY
         ..modelScaleZ = modelScaleZ

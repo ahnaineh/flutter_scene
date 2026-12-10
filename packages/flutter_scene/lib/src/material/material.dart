@@ -375,6 +375,24 @@ abstract class Material {
   @internal
   int lightChannelMask = 0xFF;
 
+  /// Whether draws with this material sample the frame's shadows: the sun's
+  /// cascades and the shadow tiles of spot and point lights.
+  ///
+  /// When false, the material draws with its no-shadow shader even while the
+  /// frame renders shadows, so it receives none and skips their sampling,
+  /// the costliest part of a lit pixel on many mobile GPUs. Geometry using it
+  /// still casts. Use it for a surface whose shadows the app supplies another
+  /// way (baked into its own texture), or one that never sits in shadow. A
+  /// material without a no-shadow shader keeps receiving them.
+  /// {@category Lighting and environment}
+  bool receivesShadows = true;
+
+  /// Whether a draw lit by [lighting] samples shadows: the frame renders
+  /// them and this material [receivesShadows].
+  @internal
+  bool samplesShadows(Lighting lighting) =>
+      lighting.shadowMap != null && receivesShadows;
+
   /// The draw's model scale (world-space lengths of the model transform's
   /// basis vectors), set by the encoder right before [bind] and packed into
   /// `FragInfo.model_scale`. Scales local-space lengths like the transmission
@@ -580,12 +598,13 @@ abstract class Material {
           : _baseShader(_noShadowRadianceCubeFragmentShaderName!);
 
   /// Whether [fragmentShaderForLighting] picks a no-shadow twin for
-  /// [lighting], which is also what decides whether the `shadow_map` sampler
-  /// (which that twin does not declare) gets bound. Both decisions must come
-  /// from here, like [usesRadianceCubeVariant].
+  /// [lighting] (the frame renders no shadows, or this material does not
+  /// [receivesShadows]), which is also what decides whether the `shadow_map`
+  /// sampler (which that twin does not declare) gets bound. Both decisions
+  /// must come from here, like [usesRadianceCubeVariant].
   @internal
   bool usesNoShadowVariant(Lighting lighting) =>
-      lighting.shadowMap == null &&
+      !samplesShadows(lighting) &&
       (usesRadianceCubeVariant(lighting)
               ? noShadowRadianceCubeFragmentShader
               : noShadowFragmentShader) !=
