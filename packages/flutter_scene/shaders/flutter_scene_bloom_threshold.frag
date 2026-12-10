@@ -85,41 +85,72 @@ void main() {
       ? threshold_info.firefly_scale
       : 0.0;
   vec3 sum = vec3(0.0);
-  for (int gy = 0; gy < kMaxGroups; gy++) {
-    if (gy >= groups.y) {
-      break;
-    }
-    for (int gx = 0; gx < kMaxGroups; gx++) {
-      if (gx >= groups.x) {
+  if (scale <= 0.0) {
+    // Without per-texel Karis firefly weighting, each aligned 2x2 group can be
+    // sampled with a single hardware bilinear fetch at its coverage-weighted
+    // centroid, cutting RGBA16F texture fetches by 4x on high-DPR mobile GPUs.
+    for (int gy = 0; gy < kMaxGroups; gy++) {
+      if (gy >= groups.y) {
         break;
       }
-      // The group's Karis-weighted average, carried by the box coverage of
-      // its texels. Unweighted, this is exactly the box average.
-      vec3 group_sum = vec3(0.0);
-      float group_weight = 0.0;
-      float group_coverage = 0.0;
-      for (int j = 0; j < 2; j++) {
-        for (int i = 0; i < 2; i++) {
-          vec2 t = (first_group + vec2(float(gx), float(gy))) * 2.0 +
-                   vec2(float(i), float(j));
-          float wx = min(hi.x, t.x + 1.0) - max(lo.x, t.x);
-          float wy = min(hi.y, t.y + 1.0) - max(lo.y, t.y);
-          if (wx <= 0.0 || wy <= 0.0) {
-            continue;
-          }
-          vec3 tap = Threshold((t + 0.5) / size);
-          float coverage = wx * wy;
-          float weight = coverage;
-          if (scale > 0.0) {
-            weight /= 1.0 + dot(tap, vec3(0.2126, 0.7152, 0.0722)) / scale;
-          }
-          group_sum += tap * weight;
-          group_weight += weight;
-          group_coverage += coverage;
-        }
+      float y0 = (first_group.y + float(gy)) * 2.0;
+      float wy0 = max(0.0, min(hi.y, y0 + 1.0) - max(lo.y, y0));
+      float wy1 = max(0.0, min(hi.y, y0 + 2.0) - max(lo.y, y0 + 1.0));
+      float wy = wy0 + wy1;
+      if (wy <= 0.0) {
+        continue;
       }
-      if (group_weight > 0.0) {
-        sum += group_sum * (group_coverage / group_weight);
+      float sample_y = (y0 + 0.5 + wy1 / wy) / size.y;
+      for (int gx = 0; gx < kMaxGroups; gx++) {
+        if (gx >= groups.x) {
+          break;
+        }
+        float x0 = (first_group.x + float(gx)) * 2.0;
+        float wx0 = max(0.0, min(hi.x, x0 + 1.0) - max(lo.x, x0));
+        float wx1 = max(0.0, min(hi.x, x0 + 2.0) - max(lo.x, x0 + 1.0));
+        float wx = wx0 + wx1;
+        if (wx <= 0.0) {
+          continue;
+        }
+        float sample_x = (x0 + 0.5 + wx1 / wx) / size.x;
+        sum += Threshold(vec2(sample_x, sample_y)) * (wx * wy);
+      }
+    }
+  } else {
+    for (int gy = 0; gy < kMaxGroups; gy++) {
+      if (gy >= groups.y) {
+        break;
+      }
+      for (int gx = 0; gx < kMaxGroups; gx++) {
+        if (gx >= groups.x) {
+          break;
+        }
+        // The group's Karis-weighted average, carried by the box coverage of
+        // its texels. Unweighted, this is exactly the box average.
+        vec3 group_sum = vec3(0.0);
+        float group_weight = 0.0;
+        float group_coverage = 0.0;
+        for (int j = 0; j < 2; j++) {
+          for (int i = 0; i < 2; i++) {
+            vec2 t = (first_group + vec2(float(gx), float(gy))) * 2.0 +
+                     vec2(float(i), float(j));
+            float wx = min(hi.x, t.x + 1.0) - max(lo.x, t.x);
+            float wy = min(hi.y, t.y + 1.0) - max(lo.y, t.y);
+            if (wx <= 0.0 || wy <= 0.0) {
+              continue;
+            }
+            vec3 tap = Threshold((t + 0.5) / size);
+            float coverage = wx * wy;
+            float weight = coverage;
+            weight /= 1.0 + dot(tap, vec3(0.2126, 0.7152, 0.0722)) / scale;
+            group_sum += tap * weight;
+            group_weight += weight;
+            group_coverage += coverage;
+          }
+        }
+        if (group_weight > 0.0) {
+          sum += group_sum * (group_coverage / group_weight);
+        }
       }
     }
   }
