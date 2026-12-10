@@ -767,10 +767,10 @@ base class Scene implements SceneGraph {
   /// passes it to its `errorBuilder`, or reports it and stays on its loading
   /// builder.
   static Future<void> initializeStaticResources() {
+    listenForMemoryPressure();
     if (_initializeStaticResources != null) {
       return _initializeStaticResources!;
     }
-    listenForMemoryPressure();
     _initializeStaticResources = _initializeGpuBackend()
         .then(
           (_) => Future.wait([
@@ -2940,6 +2940,7 @@ base class Scene implements SceneGraph {
   }) {
     if (_renderingDepth == 0) {
       _mutationNotifiedSinceRender = false;
+      listenForMemoryPressure();
     }
     _renderingDepth++;
     try {
