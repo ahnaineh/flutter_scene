@@ -72,6 +72,8 @@ class EngineLightingUniforms {
     Lighting lighting,
     EnvironmentMap env, {
     int nodeChannelMask = 0xFF,
+    bool receivesShadows = true,
+    bool isOpaque = true,
     double modelScaleX = 1.0,
     double modelScaleY = 1.0,
     double modelScaleZ = 1.0,
@@ -194,12 +196,24 @@ class EngineLightingUniforms {
     fragInfo[31] = lighting.ssaoIndirectLight ? 1.0 : 0.0;
     // ssao_lighting at [164..167]: x is the fraction of screen-space
     // occlusion applied to analytic direct lights, y the multi-bounce
-    // amount, z whether the occlusion texture's ba carry a packed bent
-    // normal, w whether its g channel carries the sun contact shadow.
+    // amount, z what the occlusion texture's ba carry (1 a packed bent
+    // normal, 2 the packed view depth, 0 neither), w whether its g channel
+    // carries the sun's contact or screen-space shadow.
     fragInfo[164] = lighting.ssaoDirectLightAffect.clamp(0.0, 1.0);
     fragInfo[165] = lighting.ssaoMultiBounce.clamp(0.0, 1.0);
-    fragInfo[166] = lighting.ssaoBentNormals ? 1.0 : 0.0;
-    fragInfo[167] = lighting.ssaoContactShadows ? 1.0 : 0.0;
+    fragInfo[166] = lighting.ssaoPacksDepth
+        ? 2.0
+        : lighting.ssaoBentNormals
+        ? 1.0
+        : 0.0;
+    // Translucent materials do not write to the opaque depth prepass, so they
+    // must not inherit the screen-space directional shadow of opaque geometry
+    // behind them (they sample forward shadows directly when enabled).
+    final allowSsaoShadow =
+        lighting.ssaoContactShadows &&
+        receivesShadows &&
+        (isOpaque || !lighting.screenSpaceDirectionalShadows);
+    fragInfo[167] = allowSsaoShadow ? 1.0 : 0.0;
     // model_scale at [168..170]: the draw's model scale, set by the encoder
     // on the material before bind (replaces the old v_model_scale varying).
     fragInfo[168] = modelScaleX;

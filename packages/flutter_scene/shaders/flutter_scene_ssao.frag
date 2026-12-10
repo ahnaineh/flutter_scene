@@ -19,6 +19,7 @@ uniform sampler2D linear_depth;
 uniform sampler2D depth_mip1;
 uniform sampler2D depth_mip2;
 uniform sampler2D depth_mip3;
+uniform highp sampler2D shadow_map;
 
 uniform SsaoInfo {
   // x, y: occlusion target size in pixels. z, w: its reciprocal.
@@ -40,6 +41,21 @@ uniform SsaoInfo {
   vec4 contact;
   // xy: the NDC position of the view axis. z: 1 for an orthographic camera.
   vec4 proj_offset;
+  // Screen-space directional shadow parameters (inactive when shadow_dir.w <= 0).
+  // xyz: world-space unit vector toward the sun. w: cascade count (0..4).
+  highp vec4 shadow_dir;
+  // x: depth bias, y: normal bias, z: softness, w: fade range.
+  highp vec4 shadow_params;
+  // x: shadow texel size (1 / cascade res), yz: cascade UV extent, w: columns.
+  highp vec4 shadow_atlas;
+  // xyzw: per-cascade world box sizes.
+  highp vec4 shadow_boxes;
+  // x: max shadow view distance, yzw: unused.
+  highp vec4 shadow_limit;
+  // View-space to world-space transform (camera basis + camera position).
+  highp mat4 view_to_world;
+  // Up to four directional shadow cascade world -> clip matrices.
+  highp mat4 shadow_matrices[4];
 }
 ssao;
 
@@ -59,6 +75,156 @@ const float kNumericEpsilon = 0.0001;
 #define AO_INFO ssao
 #include <ssao_geometry.glsl>
 #include <contact_shadow.glsl>
+
+// Compares [receiver_depth] with the caster depth [p] filter radii from [uv] in
+// one cascade's atlas tile. Returns 1 when lit.
+float ScreenShadowTap(vec2 p, highp float radius, highp vec2 uv,
+                      highp vec2 origin, highp vec2 extent, highp float texel,
+                      highp float receiver_depth) {
+  highp vec2 cuv = clamp(uv + p * radius, vec2(texel), vec2(1.0 - texel));
+  highp vec2 atlas_uv = origin + vec2(cuv.x, 1.0 - cuv.y) * extent;
+  highp float caster_depth = textureLod(shadow_map, atlas_uv, 0.0).r;
+  return receiver_depth <= caster_depth ? 1.0 : 0.0;
+}
+
+// [ScreenShadowTap] over the four nearest shadow texels, blended by distance, so
+// the result changes smoothly as the receiver moves between texels.
+float ScreenShadowTapBilinear(vec2 p, highp float radius, highp vec2 uv,
+                              highp vec2 origin, highp vec2 extent,
+                              highp float texel, highp float receiver_depth) {
+  highp vec2 cuv = clamp(uv + p * radius, vec2(texel), vec2(1.0 - texel));
+  highp vec2 tile_tex = vec2(cuv.x, 1.0 - cuv.y) / texel - vec2(0.5);
+  highp vec2 base = floor(tile_tex);
+  highp vec2 f = tile_tex - base;
+  highp vec2 cuv00 = (base + vec2(0.5)) * texel;
+  highp vec2 atlas_uv00 = origin + cuv00 * extent;
+  highp vec2 step_uv = texel * extent;
+
+  highp float d00 = textureLod(shadow_map, atlas_uv00, 0.0).r;
+  highp float d10 =
+      textureLod(shadow_map, atlas_uv00 + vec2(step_uv.x, 0.0), 0.0).r;
+  highp float d01 =
+      textureLod(shadow_map, atlas_uv00 + vec2(0.0, step_uv.y), 0.0).r;
+  highp float d11 = textureLod(shadow_map, atlas_uv00 + step_uv, 0.0).r;
+
+  float s00 = receiver_depth <= d00 ? 1.0 : 0.0;
+  float s10 = receiver_depth <= d10 ? 1.0 : 0.0;
+  float s01 = receiver_depth <= d01 ? 1.0 : 0.0;
+  float s11 = receiver_depth <= d11 ? 1.0 : 0.0;
+
+  return mix(mix(s00, s10, f.x), mix(s01, s11, f.x), f.y);
+}
+
+float EvaluateScreenSpaceSunShadow(highp vec3 view_pos, vec3 view_normal) {
+  highp vec3 world_pos = (ssao.view_to_world * vec4(view_pos, 1.0)).xyz;
+  vec3 world_normal = normalize(mat3(ssao.view_to_world) * view_normal);
+  float ndotl = dot(world_normal, ssao.shadow_dir.xyz);
+  if (ndotl <= 0.0) {
+    // Surfaces facing away from the sun are in shadow; returning 0.0 matches
+    // the shadowed receiver behind their silhouette so bilinear sampling
+    // never bleeds a bright halo onto the cast shadow edge.
+    return 0.0;
+  }
+
+  float ndotl_c = max(ndotl, 0.25);
+  // Clamp slope tightly so reconstructed depth normals on fine foliage never
+  // push the receiver far off the surface and cause frame-to-frame shimmer.
+  float slope = min(sqrt(max(1.0 - ndotl_c * ndotl_c, 0.0)) /
+                        (ndotl_c * ndotl_c),
+                    2.0);
+  highp float normal_offset =
+      ssao.shadow_params.y + ssao.shadow_params.z * slope;
+  highp vec3 biased = world_pos + world_normal * normal_offset;
+
+  int count = int(ssao.shadow_dir.w + 0.5);
+  highp float texel = ssao.shadow_atlas.x;
+  highp vec2 extent = ssao.shadow_atlas.yz;
+  highp float columns = ssao.shadow_atlas.w;
+
+  highp vec3 chosen_proj = vec3(0.0);
+  highp float chosen_box = 1.0;
+  int chosen = -1;
+  for (int c = 0; c < 4; c++) {
+    if (c >= count) break;
+    highp vec4 clip;
+    highp float box;
+    if (c == 0) {
+      clip = ssao.shadow_matrices[0] * vec4(biased, 1.0);
+      box = ssao.shadow_boxes.x;
+    } else if (c == 1) {
+      clip = ssao.shadow_matrices[1] * vec4(biased, 1.0);
+      box = ssao.shadow_boxes.y;
+    } else if (c == 2) {
+      clip = ssao.shadow_matrices[2] * vec4(biased, 1.0);
+      box = ssao.shadow_boxes.z;
+    } else {
+      clip = ssao.shadow_matrices[3] * vec4(biased, 1.0);
+      box = ssao.shadow_boxes.w;
+    }
+    highp vec3 proj = clip.xyz / clip.w;
+    highp vec2 uv = proj.xy * 0.5 + 0.5;
+    if (uv.x >= texel && uv.x <= 1.0 - texel && uv.y >= texel &&
+        uv.y <= 1.0 - texel && proj.z >= 0.0 && proj.z <= 1.0) {
+      chosen = c;
+      chosen_proj = proj;
+      chosen_box = box;
+      break;
+    }
+  }
+  if (chosen < 0) {
+    return 1.0;
+  }
+
+  highp vec2 uv = chosen_proj.xy * 0.5 + 0.5;
+  highp float receiver_depth =
+      chosen_proj.z - ssao.shadow_params.x / (7.0 * chosen_box);
+  highp float fc = float(chosen);
+  highp vec2 origin =
+      vec2(mod(fc, columns), floor((fc + 0.5) / columns)) * extent;
+  highp float radius = max(ssao.shadow_params.z / chosen_box, texel);
+
+  // Five taps settle a fully lit or fully shadowed receiver, and four bilinear
+  // ones shape the penumbra. Unrotated, so the pattern holds still on a surface
+  // as the camera pans instead of crawling with the pixel grid.
+  float probe =
+      ScreenShadowTap(vec2(0.0), radius, uv, origin, extent, texel,
+                      receiver_depth) +
+      ScreenShadowTap(vec2(-1.0, -1.0), radius, uv, origin, extent, texel,
+                      receiver_depth) +
+      ScreenShadowTap(vec2(1.0, -1.0), radius, uv, origin, extent, texel,
+                      receiver_depth) +
+      ScreenShadowTap(vec2(-1.0, 1.0), radius, uv, origin, extent, texel,
+                      receiver_depth) +
+      ScreenShadowTap(vec2(1.0, 1.0), radius, uv, origin, extent, texel,
+                      receiver_depth);
+  float shadow = probe * 0.2;
+  if (probe >= 0.5 && probe <= 4.5) {
+    float lit =
+        ScreenShadowTapBilinear(vec2(-0.7071, -0.7071), radius, uv, origin,
+                                extent, texel, receiver_depth) +
+        ScreenShadowTapBilinear(vec2(0.7071, -0.7071), radius, uv, origin,
+                                extent, texel, receiver_depth) +
+        ScreenShadowTapBilinear(vec2(-0.7071, 0.7071), radius, uv, origin,
+                                extent, texel, receiver_depth) +
+        ScreenShadowTapBilinear(vec2(0.7071, 0.7071), radius, uv, origin,
+                                extent, texel, receiver_depth);
+    shadow = lit * 0.25;
+  }
+
+  if (chosen == count - 1 && ssao.shadow_params.w > 0.0) {
+    highp float fade = ssao.shadow_params.w / chosen_box;
+    vec2 edge = smoothstep(vec2(0.0), vec2(fade), uv) *
+                smoothstep(vec2(0.0), vec2(fade), vec2(1.0) - uv);
+    shadow = mix(1.0, shadow, edge.x * edge.y);
+  }
+  highp float limit = ssao.shadow_limit.x;
+  if (limit > 0.0) {
+    highp float width = max(ssao.shadow_params.w, limit * 0.1);
+    float dist_fade = smoothstep(limit - width, limit, view_pos.z);
+    shadow = mix(shadow, 1.0, dist_fade);
+  }
+  return shadow;
+}
 
 float SampleObscurance(vec3 normal, vec3 delta, float falloff_scale,
                        float horizon) {
@@ -104,9 +270,16 @@ void main() {
   float rotation = noise * 2.0 * kPi;
 
   float contact_visibility = 1.0;
-  if (ssao.contact.w > 0.0) {
-    contact_visibility = MarchContactShadow(
-        origin, InterleavedGradientNoise(gl_FragCoord.xy + vec2(47.0, 17.0)));
+  if (ssao.shadow_dir.w > 0.5) {
+    float sun_shadow = EvaluateScreenSpaceSunShadow(origin, normal);
+    contact_visibility = min(contact_visibility, sun_shadow);
+  }
+  // Skip the 8-step contact-shadow ray march on pixels already in sun shadow.
+  if (ssao.contact.w > 0.0 && contact_visibility > 0.05) {
+    contact_visibility = min(
+        contact_visibility,
+        MarchContactShadow(
+            origin, InterleavedGradientNoise(gl_FragCoord.xy + vec2(47.0, 17.0))));
   }
   float spiral_turns = sample_count <= 8 ? 3.0
       : (sample_count <= 12 ? 5.0 : (sample_count <= 20 ? 7.0 : 14.0));

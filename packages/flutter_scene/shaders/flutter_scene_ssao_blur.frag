@@ -16,7 +16,10 @@ uniform BlurInfo {
   // falloff scale (world units). w: 1 on the final pass, otherwise 0.
   vec4 texel;
   // xy: filter axis. z: 1 when ba carries an octahedrally packed bent normal
-  // that must be renormalized after filtering. w: unused.
+  // that must be renormalized after filtering. w: above 0
+  // when g carries a screen-space sun shadow, and the packed view depth is
+  // written to ba. 1 passes the shadow through unfiltered, and 2 filters it,
+  // for one that also holds the dithered contact shadow.
   vec4 axis;
 }
 blur;
@@ -24,41 +27,55 @@ blur;
 in vec2 v_uv;
 out vec4 frag_color;
 
-#define BLUR_RADIUS 4
+#define BLUR_RADIUS 3
 
 const float kEpsilon = 0.0001;
+const float kGaussianWeights[4] = float[4](
+    0.214607, 0.189879, 0.131514, 0.071303);
 
 #include <interleaved_gradient_noise.glsl>
 #include <octahedral.glsl>
-
-float GaussianWeight(int offset) {
-  int i = abs(offset);
-  if (i == 0) return 0.153170;
-  if (i == 1) return 0.144893;
-  if (i == 2) return 0.122649;
-  if (i == 3) return 0.092902;
-  return 0.062970;
-}
+#include <occlusion_depth.glsl>
 
 void main() {
   float center_depth = texture(linear_depth, v_uv).r;
   float depth_scale = max(blur.texel.z, kEpsilon);
+  float inv_depth_scale = 1.0 / depth_scale;
   vec2 gradient = vec2(dFdx(center_depth), dFdy(center_depth));
+  bool carries_sun_shadow = blur.axis.w > 0.5;
 
   vec4 ao_sum = vec4(0.0);
   float weight_sum = 0.0;
+  float center_green = 1.0;
   for (int i = -BLUR_RADIUS; i <= BLUR_RADIUS; i++) {
     vec2 pixel_offset = blur.axis.xy * float(i);
     vec2 uv = v_uv + pixel_offset * blur.texel.xy;
     float depth = texture(linear_depth, uv).r;
     float slope = clamp(dot(gradient, pixel_offset), -depth_scale, depth_scale);
     float delta = abs(depth - (center_depth + slope));
-    float weight = GaussianWeight(i) * exp(-delta / depth_scale);
-    ao_sum += texture(ao_texture, uv) * weight;
+    float d = delta * inv_depth_scale;
+    float bilateral = 1.0 / (1.0 + d * d);
+    float weight = kGaussianWeights[abs(i)] * bilateral;
+    vec4 tap = texture(ao_texture, uv);
+    ao_sum += tap * weight;
     weight_sum += weight;
+    if (i == 0) {
+      center_green = tap.g;
+    }
   }
 
   vec4 result = ao_sum / max(weight_sum, kEpsilon);
+  if (carries_sun_shadow) {
+    // The shadow is already filtered in the shadow map, and blurring it here
+    // would soften it twice.
+    if (blur.axis.w < 1.5) {
+      result.g = center_green;
+    }
+    // Receivers upsample this target by depth, which keeps a shadow edge on
+    // the surface that casts or catches it. Written from the texel's own
+    // depth, never filtered.
+    result.ba = PackOcclusionDepth(center_depth);
+  }
   if (blur.texel.w > 0.5) {
     result.r += (InterleavedGradientNoise(gl_FragCoord.xy) - 0.5) / 255.0;
     if (blur.axis.z > 0.5) {

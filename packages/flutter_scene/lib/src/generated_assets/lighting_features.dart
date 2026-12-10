@@ -27,6 +27,15 @@ enum LightingFeature {
     'ambient_occlusion',
     'FLUTTER_SCENE_NO_SCREEN_SPACE_OCCLUSION',
   ),
+
+  /// Advanced screen-space occlusion features (bent normals, multi-bounce
+  /// tinting, specular occlusion cones, and screen-space indirect light).
+  /// Basic diffuse AO (.r) and contact/screen-space sun shadows (.g) remain
+  /// active when compiled out.
+  advancedAmbientOcclusion(
+    'advanced_ambient_occlusion',
+    'FLUTTER_SCENE_NO_ADVANCED_SSAO',
+  ),
   pointShadows('point_shadows', 'FLUTTER_SCENE_NO_POINT_SHADOWS'),
 
   /// Spot light shadows. Spots draw unshadowed without it.

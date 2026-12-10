@@ -141,6 +141,7 @@ const _frameworkShaderFiles = <String>[
   'noise.glsl',
   'normals.glsl',
   'octahedral.glsl',
+  'occlusion_depth.glsl',
   'pbr.glsl',
   'scene_inputs.glsl',
   'smaa.glsl',

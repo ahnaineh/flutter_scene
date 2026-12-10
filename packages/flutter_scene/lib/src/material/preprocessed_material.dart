@@ -280,6 +280,8 @@ class PreprocessedMaterial extends Material implements HotReloadableFmat {
       lighting,
       env,
       nodeChannelMask: lightChannelMask,
+      receivesShadows: receivesShadows,
+      isOpaque: isOpaque(),
       modelScaleX: modelScaleX,
       modelScaleY: modelScaleY,
       modelScaleZ: modelScaleZ,

@@ -47,6 +47,7 @@
 // Distance fog (the FogInfo block + ApplyFog), applied to the final lit color.
 #include <fog.glsl>
 #include <octahedral.glsl>
+#include <occlusion_depth.glsl>
 // The baked lightmap. Included only where it is used, so a plain lit entry
 // compiles to exactly the same code it did before the slot existed.
 #ifdef FLUTTER_SCENE_LIGHTMAP
@@ -241,6 +242,57 @@ float ComputeBentConeOcclusion(vec3 bent_normal, vec3 reflection,
       (between - vis_angle + lobe_angle) / (2.0 * lobe_angle), 0.0, 1.0);
   return 1.0 - smoothstep(0.0, 1.0, overlap);
 }
+
+#if !defined(FLUTTER_SCENE_SKIP_SSAO) && !defined(FLUTTER_SCENE_NO_SCREEN_SPACE_OCCLUSION)
+// Samples the screen-space occlusion target at [screen_uv].
+//
+// A half-resolution target that carries the sun shadow also carries the depth
+// each texel was computed at. Plain bilinear filtering would mix texels from
+// both sides of a silhouette, bleeding a recess's shadow onto the frame in
+// front of it in steps that jump as the camera pans. The four texels are
+// weighted by how close they are to this fragment's surface instead.
+//
+// Has a single return, and takes its derivative first: an early return compiles
+// to a loop, where ANGLE reads a derivative as 0.
+vec4 SampleScreenSpaceOcclusion(highp vec2 screen_uv) {
+  highp float depth = GetFragmentViewDepth();
+  // Relative depth a texel may differ by and still count as this surface: the
+  // change across one occlusion texel (two pixels) on a tilted surface, and
+  // never less than a few packing steps.
+  highp float tolerance =
+      max(2.0 * fwidth(depth) / (1.0 + max(depth, 0.0)), 4e-4);
+  vec4 result;
+  if (frag_info.ssao_lighting.z < 1.5) {
+    result = textureLod(ssao_texture, screen_uv, 0.0);
+  } else {
+    ivec2 size = textureSize(ssao_texture, 0);
+    highp vec2 texel = screen_uv * vec2(size) - 0.5;
+    ivec2 base = ivec2(floor(texel));
+    vec2 f = vec2(texel - floor(texel));
+    ivec2 last = size - ivec2(1);
+    highp float code = OcclusionDepthCode(depth);
+    // Turns a difference in log2 codes into a relative depth difference.
+    highp float scale = kOcclusionDepthRange * 0.6931472 / tolerance;
+
+    vec4 sum = vec4(0.0);
+    float weight_sum = 0.0;
+    for (int i = 0; i < 4; i++) {
+      ivec2 corner = ivec2(i & 1, i >> 1);
+      vec4 tap =
+          texelFetch(ssao_texture, clamp(base + corner, ivec2(0), last), 0);
+      vec2 w = mix(1.0 - f, f, vec2(corner));
+      highp float d =
+          min(abs(UnpackOcclusionDepthCode(tap.ba) - code) * scale, 64.0);
+      // The floor keeps a fragment no texel matches on its nearest surface.
+      float weight = (w.x * w.y + 1e-3) / (1.0 + float(d * d));
+      sum += tap * weight;
+      weight_sum += weight;
+    }
+    result = sum / weight_sum;
+  }
+  return result;
+}
+#endif
 
 // Approximates the light that keeps bouncing inside an occluded cavity,
 // tinted by the surface albedo, so occlusion converges toward the surface
@@ -462,13 +514,24 @@ highp vec4 EvaluateLighting(MaterialInputs material) {
     // each backend.
     // Both terms estimate the same visibility. Multiplying them counts the
     // same blocked hemisphere twice and over-darkens surfaces with baked AO.
-    ssao_sample = texture(ssao_texture, screen_uv);
+    ssao_sample = SampleScreenSpaceOcclusion(screen_uv);
+#ifdef FLUTTER_SCENE_NO_ADVANCED_SSAO
+    occlusion = min(occlusion, ssao_sample.r);
+    if (frag_info.ssao_lighting.y > 0.0) {
+      diffuse_occlusion = mix(
+          vec3(occlusion), MultiBounceOcclusion(occlusion, albedo),
+          clamp(frag_info.ssao_lighting.y, 0.0, 1.0));
+    } else {
+      diffuse_occlusion = vec3(occlusion);
+    }
+#else
     // With indirect light active the texture carries radiance in rgb and
     // visibility in a; otherwise visibility rides in r.
     occlusion = min(
         occlusion,
         frag_info.camera_up.w > 0.5 ? ssao_sample.a : ssao_sample.r);
-    if (frag_info.ssao_lighting.z > 0.5 && frag_info.camera_up.w < 0.5) {
+    if (frag_info.ssao_lighting.z > 0.5 && frag_info.ssao_lighting.z < 1.5 &&
+        frag_info.camera_up.w < 0.5) {
       // The packed view-space bent normal, rotated into world space with the
       // camera basis the depth prepass rendered from.
       vec3 bent_view = OctDecode(ssao_sample.ba);
@@ -480,9 +543,14 @@ highp vec4 EvaluateLighting(MaterialInputs material) {
     }
     // Occluded creases keep albedo-tinted bounce light instead of darkening
     // to gray.
-    diffuse_occlusion = mix(
-        vec3(occlusion), MultiBounceOcclusion(occlusion, albedo),
-        clamp(frag_info.ssao_lighting.y, 0.0, 1.0));
+    if (frag_info.ssao_lighting.y > 0.0) {
+      diffuse_occlusion = mix(
+          vec3(occlusion), MultiBounceOcclusion(occlusion, albedo),
+          clamp(frag_info.ssao_lighting.y, 0.0, 1.0));
+    } else {
+      diffuse_occlusion = vec3(occlusion);
+    }
+#endif
   }
 #endif
 
@@ -526,9 +594,15 @@ highp vec4 EvaluateLighting(MaterialInputs material) {
   // Screen-space contact shadow for the sun, marched by the occlusion pass.
   // Applies whether or not a shadow map is active, grounding small contacts
   // that shadow-map resolution and bias miss.
+#ifdef FLUTTER_SCENE_NO_ADVANCED_SSAO
+  if (frag_info.ssao_lighting.w > 0.5) {
+    shadow = min(shadow, ssao_sample.g);
+  }
+#else
   if (frag_info.ssao_lighting.w > 0.5 && frag_info.camera_up.w < 0.5) {
     shadow = min(shadow, ssao_sample.g);
   }
+#endif
 #endif
   float sun_visibility = facing * shadow;
 
@@ -1044,6 +1118,9 @@ highp vec4 EvaluateLighting(MaterialInputs material) {
   // reflections, so derive a dedicated specular occlusion when it is
   // enabled; otherwise the specular lobe uses the same occlusion (the
   // historical behavior).
+#ifdef FLUTTER_SCENE_NO_ADVANCED_SSAO
+  float specular_occlusion = occlusion;
+#else
   float specular_occlusion;
 #ifndef FLUTTER_SCENE_NO_SCREEN_SPACE_OCCLUSION
   if (frag_info.ssao_params.y > 1.5 && ao_bent_valid > 0.5) {
@@ -1057,6 +1134,7 @@ highp vec4 EvaluateLighting(MaterialInputs material) {
   } else {
     specular_occlusion = occlusion;
   }
+#endif
 #ifdef FLUTTER_SCENE_HOOK_AMBIENT
   // A non-negative value from Ambient() replaces the engine's choice.
   if (ambient_context.specular_occlusion >= 0.0) {
@@ -1077,7 +1155,9 @@ highp vec4 EvaluateLighting(MaterialInputs material) {
       (indirect_diffuse * diffuse_occlusion +
        indirect_specular * specular_occlusion) *
       ambient_shadow;
-#if !defined(FLUTTER_SCENE_SKIP_SSAO) && !defined(FLUTTER_SCENE_NO_SCREEN_SPACE_OCCLUSION)
+#if !defined(FLUTTER_SCENE_SKIP_SSAO) && \
+    !defined(FLUTTER_SCENE_NO_SCREEN_SPACE_OCCLUSION) && \
+    !defined(FLUTTER_SCENE_NO_ADVANCED_SSAO)
   // Screen-space bounce: the occlusion pass's gathered radiance lights the
   // diffuse lobe. Its own bitfield already resolved visibility, so only the
   // baked occlusion map applies.
@@ -1096,11 +1176,13 @@ highp vec4 EvaluateLighting(MaterialInputs material) {
     vec3 coat_reflection = reflect(-camera_normal, coat_normal);
     highp vec3 coat_prefiltered = SampleRadianceEnv(prefiltered_radiance,
         environment_transform * coat_reflection, coat_roughness);
+#ifndef FLUTTER_SCENE_NO_ENVIRONMENT_BLEND
     if (env_blend > 0.0) {
       highp vec3 coat_prefiltered_b = SampleRadianceEnv(prefiltered_radiance_b,
           environment_transform * coat_reflection, coat_roughness);
       coat_prefiltered = mix(coat_prefiltered, coat_prefiltered_b, env_blend);
     }
+#endif
     vec2 coat_ab = texture(
         brdf_lut,
         DfgLutUv(vec2(coat_n_dot_v, min(coat_roughness, 0.99)))).rg;

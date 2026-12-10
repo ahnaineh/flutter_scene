@@ -6,10 +6,15 @@ import 'package:flutter_scene/src/gpu/gpu.dart' as gpu;
 import 'package:flutter_scene/src/gpu/render_pass_compat.dart';
 
 import 'package:flutter_scene/src/ambient_occlusion.dart';
+import 'package:flutter_scene/src/light.dart'
+    show DirectionalLight, ShadowCascade;
 import 'package:flutter_scene/src/render/depth_prepass.dart';
 import 'package:flutter_scene/src/render/projection_params.dart';
 import 'package:flutter_scene/src/render/scene_pass.dart'
     show kSceneColorBlackboardKey;
+import 'package:flutter_scene/src/render/shadow_atlas_layout.dart';
+import 'package:flutter_scene/src/render/shadow_pass.dart'
+    show kShadowAtlasLayoutBlackboardKey, kShadowMapBlackboardKey;
 import 'package:flutter_scene/src/render/render_graph.dart';
 import 'package:flutter_scene/src/shaders.dart';
 import 'package:flutter_scene/src/render/frame_transients.dart';
@@ -124,13 +129,23 @@ class SsaoPass extends RenderGraphPass {
     double contactDistance = 0.0,
     gpu.Texture? sceneRadiance,
     Matrix4? ssgiReprojection,
+    bool screenSpaceShadows = false,
+    Matrix4? viewToWorld,
+    DirectionalLight? directionalLight,
+    Vector3? directionalLightDirection,
+    List<ShadowCascade> cascades = const [],
   }) : _dimensions = dimensions,
        _settings = settings,
        _projection = projection,
        _contactDirectionView = contactDirectionView,
        _contactDistance = contactDistance,
        _sceneRadiance = sceneRadiance,
-       _ssgiReprojection = ssgiReprojection;
+       _ssgiReprojection = ssgiReprojection,
+       _screenSpaceShadows = screenSpaceShadows,
+       _viewToWorld = viewToWorld,
+       _directionalLight = directionalLight,
+       _directionalLightDirection = directionalLightDirection,
+       _cascades = cascades;
 
   final ui.Size _dimensions;
   final AmbientOcclusionSettings _settings;
@@ -149,6 +164,13 @@ class SsaoPass extends RenderGraphPass {
   // space (last frame's view-projection times the current view-to-world).
   final Matrix4? _ssgiReprojection;
 
+  // Screen-space directional shadow inputs (inactive unless enabled).
+  final bool _screenSpaceShadows;
+  final Matrix4? _viewToWorld;
+  final DirectionalLight? _directionalLight;
+  final Vector3? _directionalLightDirection;
+  final List<ShadowCascade> _cascades;
+
   static final gpu.Shader _vertexShader =
       baseShaderLibrary['FullscreenVertex']!;
   static final gpu.Shader _obscuranceShader =
@@ -158,8 +180,8 @@ class SsaoPass extends RenderGraphPass {
   static final gpu.Shader _downsampleShader =
       baseShaderLibrary['DepthDownsampleFragment']!;
 
-  // The depth mip chain matches the fp32 linear-depth prepass format.
-  static const gpu.PixelFormat _depthFormat = gpu.PixelFormat.r32g32b32a32Float;
+  // The mip chain keeps the prepass's fp32 depth, which is all it needs of it.
+  static const gpu.PixelFormat _depthFormat = gpu.PixelFormat.r32Float;
 
   @override
   String get name => 'SsaoPass';
@@ -275,9 +297,10 @@ class SsaoPass extends RenderGraphPass {
     final projScale = aoHeight / (2.0 * projection.scaleY);
 
     // The ground-truth path appends the mat4 reprojection for the
-    // indirect-light history sample; both end with the projection offset.
+    // indirect-light history sample (44 floats); the obscurance path appends
+    // the screen-space directional shadow block (128 floats total).
     final offsetIndex = groundTruth ? 40 : 24;
-    final info = Float32List(offsetIndex + 4)
+    final info = Float32List(groundTruth ? offsetIndex + 4 : 128)
       ..[0] = aoWidth.toDouble()
       ..[1] = aoHeight.toDouble()
       ..[2] = 1.0 / aoWidth
@@ -332,6 +355,43 @@ class SsaoPass extends RenderGraphPass {
       // placeholder whenever the matrix is absent, so the sample is moot.
       (_ssgiReprojection ?? Matrix4.identity()).copyIntoArray(info, 24);
     }
+    gpu.Texture? shadowMap;
+    if (!groundTruth && _screenSpaceShadows && _cascades.isNotEmpty) {
+      shadowMap = context.blackboard.get<gpu.Texture>(kShadowMapBlackboardKey);
+      final atlas = context.blackboard.get<ShadowAtlasLayout>(
+        kShadowAtlasLayoutBlackboardKey,
+      );
+      final light = _directionalLight;
+      final viewToWorld = _viewToWorld;
+      if (shadowMap != null && light != null && viewToWorld != null) {
+        final toSun = -(_directionalLightDirection ?? light.direction)
+            .normalized();
+        final count = math.min(_cascades.length, 4);
+        final res = atlas != null && atlas.cascadeResolution > 0
+            ? atlas.cascadeResolution
+            : light.shadowMapResolution;
+        final extent = atlas?.cascadeUvExtent ?? Vector2(1.0, 1.0);
+        info
+          ..[28] = toSun.x
+          ..[29] = toSun.y
+          ..[30] = toSun.z
+          ..[31] = count.toDouble()
+          ..[32] = light.shadowDepthBias
+          ..[33] = light.shadowNormalBias
+          ..[34] = light.shadowSoftness
+          ..[35] = light.shadowFadeRange
+          ..[36] = res > 0 ? 1.0 / res : 0.0
+          ..[37] = extent.x
+          ..[38] = extent.y
+          ..[39] = (atlas?.cascadeColumns ?? 1).toDouble()
+          ..[44] = _cascades[count - 1].splitDistance;
+        viewToWorld.copyIntoArray(info, 48);
+        for (var c = 0; c < count; c++) {
+          info[40 + c] = _cascades[c].boxSize;
+          _cascades[c].lightSpaceMatrix.copyIntoArray(info, 64 + c * 16);
+        }
+      }
+    }
     renderPass.bindUniform(
       fragmentShader.cachedUniformSlot(groundTruth ? 'GtaoInfo' : 'SsaoInfo'),
       context.transientsBuffer.emplace(ByteData.sublistView(info)),
@@ -356,6 +416,13 @@ class SsaoPass extends RenderGraphPass {
       baseDepth,
       sampler: _nearestClamp,
     );
+    if (!groundTruth) {
+      renderPass.bindTexture(
+        fragmentShader.cachedUniformSlot('shadow_map'),
+        shadowMap ?? Material.getWhitePlaceholderTexture(),
+        sampler: _nearestClamp,
+      );
+    }
     if (groundTruth) {
       renderPass.bindTexture(
         fragmentShader.cachedUniformSlot('scene_radiance'),
@@ -379,11 +446,17 @@ class SsaoBlurPass extends RenderGraphPass {
   SsaoBlurPass({
     required ui.Size dimensions,
     required AmbientOcclusionSettings settings,
+    bool carriesSunShadow = false,
+    bool carriesContactShadow = false,
   }) : _dimensions = dimensions,
-       _settings = settings;
+       _settings = settings,
+       _carriesSunShadow = carriesSunShadow,
+       _carriesContactShadow = carriesContactShadow;
 
   final ui.Size _dimensions;
   final AmbientOcclusionSettings _settings;
+  final bool _carriesSunShadow;
+  final bool _carriesContactShadow;
 
   static final gpu.Shader _vertexShader =
       baseShaderLibrary['FullscreenVertex']!;
@@ -441,7 +514,15 @@ class SsaoBlurPass extends RenderGraphPass {
         ..[3] = finalPass ? 1.0 : 0.0
         ..[4] = axisX
         ..[5] = axisY
-        ..[6] = ambientOcclusionCarriesBentNormals(_settings) ? 1.0 : 0.0;
+        ..[6] =
+            !_carriesSunShadow && ambientOcclusionCarriesBentNormals(_settings)
+            ? 1.0
+            : 0.0
+        ..[7] = !_carriesSunShadow
+            ? 0.0
+            : _carriesContactShadow
+            ? 2.0
+            : 1.0;
       renderPass.bindUniform(
         _fragmentShader.cachedUniformSlot('BlurInfo'),
         context.transientsBuffer.emplace(ByteData.sublistView(info)),

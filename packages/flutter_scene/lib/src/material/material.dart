@@ -388,10 +388,16 @@ abstract class Material {
   bool receivesShadows = true;
 
   /// Whether a draw lit by [lighting] samples shadows: the frame renders
-  /// them and this material [receivesShadows].
+  /// them, this material [receivesShadows], and shadows are not already
+  /// supplied by the screen-space directional shadow pass.
   @internal
   bool samplesShadows(Lighting lighting) =>
-      lighting.shadowMap != null && receivesShadows;
+      lighting.shadowMap != null &&
+      receivesShadows &&
+      !(lighting.screenSpaceDirectionalShadows &&
+          isOpaque() &&
+          lighting.spotShadowCount == 0 &&
+          lighting.pointShadowTileCount == 0);
 
   /// The draw's model scale (world-space lengths of the model transform's
   /// basis vectors), set by the encoder right before [bind] and packed into
